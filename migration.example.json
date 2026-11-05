@@ -1,0 +1,12 @@
+{
+  "cli": "easyeda",
+  "daemon": "http://127.0.0.1:60832",
+  "baseline": "work/kicad-baseline.json",
+  "output": "work/native",
+  "origin_mm": [
+    0,
+    0
+  ],
+  "project_name": "KiCad native rebuild",
+  "team": "default"
+}

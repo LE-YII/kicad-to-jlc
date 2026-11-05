@@ -1,0 +1,17 @@
+[
+  {
+    "ref": "R1",
+    "verified": false,
+    "metadata": {
+      "Manufacturer": "填已核实厂商",
+      "Manufacturer Part": "填已核实型号",
+      "Supplier": "LCSC",
+      "Supplier Part": "填已核实C料号",
+      "LCSC Device UUID": "填查询结果中的器件UUID",
+      "LCSC Device Library": "填查询结果中的库UUID",
+      "LCSC Footprint": "填已核实封装名称",
+      "3D Model": "填模型UUID",
+      "3D Model Transform": "复制模型变换后按当前封装校准"
+    }
+  }
+]

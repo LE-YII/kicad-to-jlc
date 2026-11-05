@@ -1,0 +1,8 @@
+work/
+.cache/
+__pycache__/
+*.pyc
+migration.json
+node_modules/
+*.epro2
+*.kicad_pcb
