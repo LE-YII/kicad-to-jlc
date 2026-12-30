@@ -66,6 +66,7 @@ async function drawOne(o:P):Promise<string>{
  switch(o.kind){
   case 'pad':return id(await eda.pcb_PrimitivePad.create(o.layer,o.num,o.x,o.y,o.rotation,compatiblePadShape(o.pad),o.net||'',o.hole||null,o.holeOffsetX||0,o.holeOffsetY||0,o.holeRotation||0,o.plated,0,undefined,o.expansion||null,undefined,false));
   case 'line':return id(await eda.pcb_PrimitiveLine.create(o.net||'',o.layer,...o.start as [number,number],...o.end as [number,number],o.width,false));
+  case 'pour':return id(await eda.pcb_PrimitivePour.create(o.net,o.layer,polygon(o.paths),'solid' as EPCB_PrimitivePourFillMethod,false,o.name,o.order,0.2,false));
   case 'via':return id(await eda.pcb_PrimitiveVia.create(o.net,o.x,o.y,o.drill,o.diameter,undefined,null,null,false));
   case 'polyline':return id(await eda.pcb_PrimitivePolyline.create(o.net||'',o.layer,eda.pcb_MathPolygon.createPolygon(o.path)!,o.width,o.locked||false));
   case 'arc':return id(await eda.pcb_PrimitiveArc.create(o.net||'',o.layer,...o.start as [number,number],...o.end as [number,number],o.angle,o.width,undefined,o.locked||false));
@@ -117,11 +118,22 @@ export async function redrawFootprint(p:P):Promise<ActionResult>{
  }catch(e){return {result:{partial:true,uuid,libraryUuid,name,documentUuid:doc?.uuid,created:made,error:String(e)}};}
 }
 
+async function checkStack(p:P){
+ await identity(p);
+ if(p.copperLayers!==await eda.pcb_Layer.getTheNumberOfCopperLayers())throw Error('Set PCB copper layer count to match KiCad before writing');
+}
 export async function placeNative(p:P):Promise<ActionResult>{
- await identity(p);const parts=arr(p,'parts');if(parts.length>20)throw Error('Placement batch limit 20');
+ await checkStack(p);const parts=arr(p,'parts');if(parts.length>20)throw Error('Placement batch limit 20');
  const made:any[]=[];const existing=await eda.pcb_PrimitiveComponent.getAll();
  try{for(const o of parts){
   if(existing.some(c=>c.getState_UniqueId()===o.uniqueId))throw Error(`Component ${o.ref} already exists; read before retry`);
+  const comp=await (async()=>{
+  if(p.placement==='footprint'){
+   const fp=await eda.lib_Footprint.get(o.uuid,o.libraryUuid);
+   if(!fp||fp.uuid!==o.uuid)throw Error('Footprint unavailable: '+o.ref);
+   await identity(p);
+   return eda.pcb_PrimitiveComponent.create(fp,o.layer,o.x,o.y,o.rotation,o.locked||false);
+  }
   // The installed 0.2.53 API does not initialize componentData for FOOTPRINT refs.
   // Use a native personal Device associated with the exact task-created footprint.
   const deviceName='K2JD_'+o.uuid;
@@ -132,19 +144,27 @@ export async function placeNative(p:P):Promise<ActionResult>{
   if(!deviceUuid)throw Error('Native Device creation returned no UUID');
   const device=await libraryQuery('device:'+o.libraryUuid+':'+deviceUuid,()=>eda.lib_Device.get(deviceUuid!,o.libraryUuid));
   if(device?.association?.footprint?.uuid!==o.uuid)throw Error('Device footprint association mismatch');
-  const comp=await eda.pcb_PrimitiveComponent.create({libraryUuid:o.libraryUuid,uuid:deviceUuid},o.layer,o.x,o.y,o.rotation,o.locked||false);
+  await identity(p);
+  return eda.pcb_PrimitiveComponent.create({libraryUuid:o.libraryUuid,uuid:deviceUuid},o.layer,o.x,o.y,o.rotation,o.locked||false);
+  })();
   const pid=id(comp);made.push({key:o.ref,id:pid});
-  await eda.pcb_PrimitiveComponent.modify(pid,{designator:o.ref,name:o.value,uniqueId:o.uniqueId,otherProperty:o.properties||{}});
+  const props=o.properties||{};
+  const supplier=props['Supplier Part']?{supplierId:props['Supplier Part'],supplier:props.Supplier,manufacturer:props.Manufacturer,manufacturerId:props['Manufacturer Part']}:{};
+  if(!await eda.pcb_PrimitiveComponent.modify(pid,{designator:o.ref,name:o.value,uniqueId:o.uniqueId,...supplier,otherProperty:props}))throw Error('Component metadata failed: '+o.ref);
   const pads=await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(pid);if(!pads)throw Error('Component pads unavailable');
   for(const pad of pads){const num=String(pad.getState_PadNumber());const net=o.nets[num]||'';await eda.pcb_PrimitivePad.modify(pad.getState_PrimitiveId(),{net});}
-  for(const attr of await eda.pcb_PrimitiveAttribute.getAll()){
-   if(attr.getState_ParentPrimitiveId()===pid)await eda.pcb_PrimitiveAttribute.modify(attr.getState_PrimitiveId(),{keyVisible:false,valueVisible:false});
-  }
- }return {result:{created:made}};}catch(e){return {result:{partial:true,created:made,error:String(e)}};}
+  const check=await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(pid);
+  if(!check||check.length!==o.padCount||check.some(q=>(q.getState_Net()||'')!==(o.nets[String(q.getState_PadNumber())]||'')))throw Error('Pad count/net mismatch: '+o.ref);
+ }
+ const ids=new Set(made.map(x=>x.id));
+ for(const attr of await eda.pcb_PrimitiveAttribute.getAll()){
+  if(ids.has(attr.getState_ParentPrimitiveId())&&(attr.getState_ValueVisible()||attr.getState_KeyVisible()))await eda.pcb_PrimitiveAttribute.modify(attr.getState_PrimitiveId(),{keyVisible:false,valueVisible:false});
+ }
+ return {result:{created:made}};}catch(e){return {result:{partial:true,created:made,error:String(e)}};}
 }
 
 export async function drawNative(p:P):Promise<ActionResult>{
- await identity(p);const objects=arr(p,'objects');
+ await checkStack(p);const objects=arr(p,'objects');
  if(objects.length>100)throw Error('Drawing batch limit 100');
  const made:any[]=[];try{for(const o of objects)made.push({key:o.key,id:await drawOne(o)});return {result:{created:made}};}
  catch(e){return {result:{partial:true,created:made,error:String(e)}};}
@@ -159,7 +179,8 @@ export async function inspectNative(p:P):Promise<ActionResult>{
  const lines=(await eda.pcb_PrimitiveLine.getAll()).map(q=>({id:q.getState_PrimitiveId(),layer:q.getState_Layer(),net:q.getState_Net(),start:[q.getState_StartX(),q.getState_StartY()],end:[q.getState_EndX(),q.getState_EndY()],width:q.getState_LineWidth()}));
  const vias=(await eda.pcb_PrimitiveVia.getAll()).map(q=>({id:q.getState_PrimitiveId(),net:q.getState_Net(),x:q.getState_X(),y:q.getState_Y(),drill:q.getState_HoleDiameter(),diameter:q.getState_Diameter()}));
  const fills=(await eda.pcb_PrimitiveFill.getAll()).map(q=>({id:q.getState_PrimitiveId(),layer:q.getState_Layer(),net:q.getState_Net(),paths:q.getState_ComplexPolygon().getSource()}));
- return {result:{components,lines,vias,fills,copperLayers:await eda.pcb_Layer.getTheNumberOfCopperLayers(),layers:await eda.pcb_Layer.getAllLayers()}};
+ const pours=(await eda.pcb_PrimitivePour.getAll()).map(q=>({layer:q.getState_Layer(),net:q.getState_Net()}));
+ return {result:{migrationSchema:2,components,lines,vias,fills,pours,copperLayers:await eda.pcb_Layer.getTheNumberOfCopperLayers(),layers:await eda.pcb_Layer.getAllLayers()}};
 }
 
 export async function readSource(p: P): Promise<ActionResult> {

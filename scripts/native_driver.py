@@ -44,7 +44,7 @@ def redraw(kind,payload,label):
  save(label+'.stdout',env)
  result=env.get('result',{})
  if not env.get('ok')or result.get('partial'):raise RuntimeError(label+': action incomplete; inspect saved response before retrying')
- print(label,'created',len(result.get('created',[])),flush=True)
+ print(label,'created',len(result['created']) if isinstance(result.get('created'),list) else result.get('created'),flush=True)
  return result
 
 def read_action(action,payload,label):
@@ -56,7 +56,8 @@ def read_action(action,payload,label):
  return env['result']
 def graphics(g,local=False,key=''):
  layer=L.get(g['layer']);sh=g['shape'];width=g['width']*MM
- if layer is None:return []
+ if layer is None:raise RuntimeError('Unmapped graphics layer: '+g['layer'])
+ if sh=='0' and layer not in (1,2,15,16):return [{'kind':'polyline','key':key,'layer':layer,'path':point(g['start'],local)+['L']+point(g['end'],local),'width':width}]
  if sh=='0':return [{'kind':'line','key':key,'layer':layer,'start':point(g['start'],local),'end':point(g['end'],local),'width':width}]
  if sh=='1':
   a,b=g['start'],g['end'];pts=[a,[a[0],b[1]],b,[b[0],a[1]]]
@@ -99,7 +100,28 @@ def pad_objects(p,index):
  expansion={'topSolderMask':p['maskMargin']*MM,'bottomSolderMask':p['maskMargin']*MM,'topPasteMask':p['pasteMargin'][0]*MM,'bottomPasteMask':p['pasteMargin'][0]*MM}
  if not any('Paste' in x for x in p['layers']):expansion.update(topPasteMask=-max(w,h),bottomPasteMask=-max(w,h))
  return [{'kind':'pad','key':f'pad-{index}','num':p['num'],'layer':layer,'x':x,'y':y,'rotation':p['angle'],'pad':shape,'hole':hole,'holeRotation':holeAngle,'plated':p['attr']!='3','expansion':expansion}]
+def preflight():
+ if CONFIG.get('placement','device') not in ('device','footprint'):raise RuntimeError('Invalid placement mode')
+ if DATA.get('schema')!=2:raise RuntimeError('Re-extract with schema 2: old baselines omit copper pours')
+ if CONFIG.get('board') and hashlib.sha256(configured_path('board').read_bytes()).hexdigest()!=DATA['sha256']:
+  raise RuntimeError('KiCad PCB changed; re-extract into a fresh output directory')
+ layers=[x for x in DATA['layers'] if x.endswith('.Cu')]
+ if set(layers) not in ({'F.Cu','B.Cu'},{'F.Cu','B.Cu','In1.Cu','In2.Cu'}):raise RuntimeError('Unsupported stackup: '+str(layers))
+ seen=set()
+ for f in DATA['footprints']:
+  if not f['ref'] or f['ref'] in seen:raise RuntimeError('Empty or duplicate reference: '+f['ref'])
+  seen.add(f['ref']);nets={}
+  for pad in f['pads']:
+   n=pad['num']
+   if (not n and pad['net']) or nets.setdefault(n,pad['net'])!=pad['net']:raise RuntimeError('Ambiguous pad net: '+f['ref']+'.'+n)
+ for z in DATA['zones']:
+  if any(z['holes']) or len(z['polygons'])!=1:raise RuntimeError('Zone cutouts/multiple contours need manual mapping: '+z['id'])
+  if z['keepout'] and z['disallowPads']:raise RuntimeError('Pad keepout unsupported')
+  if not z['keepout'] and (z['fillMode']!='0' or not z['net'] or z['priority']!=0):raise RuntimeError('Only named, priority-zero solid pours supported')
+ return len(layers)
+
 def plan():
+ preflight()
  footprints={};mapping={}
  for f in DATA['footprints']:
   objects=[]
@@ -113,7 +135,7 @@ def parts(s):
  plan=json.loads((ROOT/'native-plan.json').read_text(encoding='utf8'));out=[]
  for f in DATA['footprints']:
   a=s['footprints'][plan['mapping'][f['ref']]];x,y=point(f['pos'])
-  out.append({**a,'ref':f['ref'],'value':f['value'],'uniqueId':f['uuid'],'layer':L[f['layer']],'x':x,'y':y,'rotation':f['angle'],'locked':f['locked'],'properties':{**f['properties'],'SourceFootprint':f['footprint']},'nets':{p['num']:p['net'] for p in f['pads'] if p['num']}})
+  out.append({**a,'ref':f['ref'],'padCount':sum(any(l.endswith('.Cu') for l in p['layers']) for p in f['pads']),'value':f['value'],'uniqueId':f['uuid'],'layer':L[f['layer']],'x':x,'y':y,'rotation':f['angle'],'locked':f['locked'],'properties':{**f['properties'],'SourceFootprint':f['footprint']},'nets':{p['num']:p['net'] for p in f['pads'] if p['num']}})
  return out
 def board_objects():
  objects=[]
@@ -121,7 +143,7 @@ def board_objects():
  edges=[g for g in DATA['drawings'] if g['layer']=='Edge.Cuts'];remaining=edges[:];g=remaining.pop(0);start=g['start'];current=g['end']
  outline=point(start)
  def append_edge(g,reverse=False):
-  obj=graphics(g,False)[0];end=obj['start'] if reverse else obj['end']
+  obj=graphics(g,False)[0];end=point(g['start'] if reverse else g['end'])
   if obj['kind']=='arc':outline.extend(['ARC',-obj['angle'] if reverse else obj['angle'],*end])
   else:outline.extend(['L',*end])
  append_edge(g)
@@ -136,7 +158,7 @@ def board_objects():
   if g['layer']!='Edge.Cuts':objects+=graphics(g,False,f'board-drawing-{i}')
  for t in DATA['tracks']:
   if t['type']!='PCB_TRACK':raise RuntimeError('Unhandled curved track '+t['type'])
-  objects.append({'kind':'polyline','key':t['id'],'net':t['net'],'layer':L[t['layer']],'path':point(t['start'])+['L']+point(t['end']),'width':t['width']*MM})
+  objects.append({'kind':'line','key':t['id'],'net':t['net'],'layer':L[t['layer']],'start':point(t['start']),'end':point(t['end']),'width':t['width']*MM})
  for v in DATA['vias']:
   if v['top']!='F.Cu' or v['bottom']!='B.Cu':raise RuntimeError('Blind via requires explicit mapping')
   x,y=point(v['pos']);objects.append({'kind':'via','key':v['id'],'net':v['net'],'x':x,'y':y,'drill':v['drill']*MM,'diameter':v['diameter']*MM})
@@ -149,27 +171,92 @@ def board_objects():
    if z['disallowVias']:rules.append(3)
    if z['disallowCopper']:rules.extend([6,7,8])
    for layer in z['layers']:objects.append({'kind':'region','key':z['id']+'-'+layer,'layer':L[layer],'paths':[path(p) for p in z['polygons']],'rules':rules,'name':'source-keepout-'+z['id'][:8]})
- # The source also has twelve non-electrical paste-only aperture pads.
- # Keep their rounded geometry as native paste-layer fills, not copper pads.
+  else:
+   for layer in z['layers']:
+    objects.append(dict(kind='pour',key=z['id']+'-'+layer,layer=L[layer],net=z['net'],paths=[path(z['polygons'][0])],name='K2J_'+z['id'][:8]+'_'+layer,order=1+sum(o['kind']=='pour' for o in objects)))
+ # Handle rectangular and rounded non-electrical paste-only aperture pads.
+ # Keep their original geometry as native paste-layer fills, not copper pads.
  for f in DATA['footprints']:
   for i,p in enumerate(f['pads']):
    if not any('Paste' in l for l in p['layers']) or any(l in ['F.Cu','B.Cu'] for l in p['layers']):continue
-   if p['shape']!='4':raise RuntimeError('Unhandled paste aperture shape')
+   if p['shape'] not in ('1','4'):raise RuntimeError('Unhandled paste aperture shape')
    cx,cy=point(p['pos']);w,h=[v*MM for v in p['size']];r=p['roundrect']*MM;a=math.radians(p['angle'])
    def q(x,y):return [round(cx+math.cos(a)*x-math.sin(a)*y,8),round(cy+math.sin(a)*x+math.cos(a)*y,8)]
-   aperture=q(-w/2+r,-h/2)+['L']+q(w/2-r,-h/2)+['ARC',90]+q(w/2,-h/2+r)+['L']+q(w/2,h/2-r)+['ARC',90]+q(w/2-r,h/2)+['L']+q(-w/2+r,h/2)+['ARC',90]+q(-w/2,h/2-r)+['L']+q(-w/2,-h/2+r)+['ARC',90]+q(-w/2+r,-h/2)
+   if p['shape']=='1':
+    aperture=q(-w/2,-h/2)+['L']+q(w/2,-h/2)+q(w/2,h/2)+q(-w/2,h/2)+q(-w/2,-h/2)
+   else:aperture=q(-w/2+r,-h/2)+['L']+q(w/2-r,-h/2)+['ARC',90]+q(w/2,-h/2+r)+['L']+q(w/2,h/2-r)+['ARC',90]+q(w/2-r,h/2)+['L']+q(-w/2+r,h/2)+['ARC',90]+q(-w/2,h/2-r)+['L']+q(-w/2,-h/2+r)+['ARC',90]+q(-w/2+r,-h/2)
    objects.append({'kind':'fill','key':f'paste-aperture-{f["ref"]}-{i}','layer':L[next(l for l in p['layers'] if 'Paste' in l)],'paths':[aperture],'width':0})
  return objects
+def geometry_key(objects):
+ # Legacy plans encoded silk strokes as lines; compare their actual drawing semantics.
+ normalized=[]
+ for o in objects:
+  o=dict(o)
+  if o['kind']=='line' and o['layer'] not in (1,2,15,16):
+   o.update(kind='polyline',path=o.pop('start')+['L']+o.pop('end'))
+  normalized.append(o)
+ return json.dumps(normalized,sort_keys=True)
+
+def reuse_verified(previous,s):
+ if s.get('placedBatches') or s.get('drawnBatches'):raise RuntimeError('Cannot alter bindings after placement')
+ read=lambda path:json.loads(path.read_text(encoding='utf8'))
+ old=read(previous/'native-plan.json')['footprints'];ids=read(previous/'state.json')['footprints']
+ cache={geometry_key(old[k]['objects']):v for k,v in ids.items() if k in old and v.get('uuid') and v.get('libraryUuid')}
+ matches={}
+ for name,f in read(ROOT/'native-plan.json')['footprints'].items():
+  key=geometry_key(f['objects'])
+  if key in cache and name not in s.get('footprints',{}):matches[name]=cache[key]
+ s.setdefault('footprints',{}).update(matches);save('state',s)
+ print('Reused local bindings:',len(matches),'(not a live library verification)')
+
+def batch(kind,s,items,count,idx):
+ target={'projectUuid':s['projectUuid'],'documentUuid':s['documentUuid']}
+ label=f'{kind}-{idx:02}'
+ pending=ROOT/(label+'.pending')
+ if pending.exists() or (ROOT/(label+'.stdout.json')).exists():raise RuntimeError('Prior batch attempt: inspect before retrying '+label)
+ if not s.get('placedBatches') and not s.get('drawnBatches'):
+  info=read_action('pcb.migration.inspect',target,'prewrite')
+  if info.get('migrationSchema')!=2 or info.get('copperLayers')!=count:raise RuntimeError('Connector schema or copper layer count mismatch')
+  if any(info.get(k) for k in ['components','lines','vias','fills','pours']):raise RuntimeError('Target must be empty')
+ pending.touch(exist_ok=False)
+ key='parts' if kind=='place' else 'objects'
+ result=redraw(kind,{**target,key:items,'placement':CONFIG.get('placement','device'),'copperLayers':count},label)
+ if len(result.get('created',[]))!=len(items):raise RuntimeError('Partial batch: '+label)
+ s.setdefault('placedBatches' if kind=='place' else 'drawnBatches',[]).append(idx)
+ save('state',s);pending.unlink()
+
 def main():
  mode=sys.argv[1]
- if mode=='plan':return plan()
+ if mode!='inspect':
+  count=preflight()
+  fingerprint=hashlib.sha256(json.dumps([DATA,ORIGIN,CONFIG.get('placement','device'),2],sort_keys=True).encode()).hexdigest()
+  stamp=ROOT/'source-lock.json'
+  if stamp.exists():
+   if json.loads(stamp.read_text(encoding='utf8'))['fingerprint']!=fingerprint:raise RuntimeError('Source/config changed; choose fresh output')
+  elif state():raise RuntimeError('Unversioned state: inspect only; choose a fresh output')
+  elif mode!='plan':raise RuntimeError('Run plan first')
+  if mode=='plan':
+   objects=board_objects();plan();save('board-objects',objects)
+   save('source-lock',dict(fingerprint=fingerprint,sha256=DATA['sha256']))
+   save('conversion',dict(source=DATA['sourceName'],sha256=DATA['sha256'],kicad=DATA['kicadVersion'],layers={x:L[x] for x in DATA['layers'] if x.endswith('.Cu')},zones=DATA['zones'],counts={k:sum(o['kind']==k for o in objects) for k in sorted(set(o['kind']for o in objects))},manual=['DRC rules and pour clearance/thermals','schematic not transferred','silkscreen and designators','BOM and 3D binding','rebuild pours and verify connectivity']))
+   return
  s=state()
+ if mode=='reuse-verified':return reuse_verified(Path(sys.argv[2]),s)
+ if mode=='verify':
+  from readback import compare
+  result=read_action('pcb.migration.inspect',{'projectUuid':s['projectUuid'],'documentUuid':s['documentUuid']},'readback')
+  errors=compare(DATA,result,L,point,MM)
+  save('verification',dict(sha256=DATA['sha256'],errors=errors,documentUuid=s['documentUuid']))
+  if errors:raise RuntimeError('Readback mismatch: '+str(errors[:5]))
+  print('Passed: references, UUIDs, sides, pad locations/nets, via count, copper layer count and pour nets. Not a DRC.')
+  return
  if mode=='init':
   if s.get('projectUuid'):raise RuntimeError('Project already created')
-  r=redraw('create',{'friendlyName':CONFIG['project_name'],'teamUuid':CONFIG.get('team','default'),'internalName':'kicad-native-rebuild'},'create-project')
+  r=redraw('create',{'friendlyName':CONFIG['project_name'],'teamUuid':CONFIG.get('team','default'),'internalName':CONFIG.get('internal_name') or 'k2j-'+DATA['sha256'][:16]},'create-project')
   s['projectUuid']=r['uuid'];save('state',s)
   return
  if mode=='footprint':
+  if int(sys.argv[2])<0:raise RuntimeError('Invalid footprint index')
   p=json.loads((ROOT/'native-plan.json').read_text(encoding='utf8'))
   idx=int(sys.argv[2]);name=list(p['footprints'])[idx]
   if name in s.get('footprints',{}):raise RuntimeError('Footprint already completed')
@@ -177,6 +264,7 @@ def main():
   s.setdefault('footprints',{})[name]={'uuid':r['uuid'],'libraryUuid':r['libraryUuid'],'documentUuid':r['documentUuid']};save('state',s)
   return
  if mode=='new-board':
+  if s.get('documentUuid'):raise RuntimeError('PCB already exists')
   r=redraw('new-board',{'projectUuid':s['projectUuid']},'new-board');s['documentUuid']=r['pcbUuid'];save('state',s);return
  if mode=='inspect':
   label=sys.argv[2] if len(sys.argv)>2 else 'inspect'
@@ -184,15 +272,15 @@ def main():
   print(label,{k:len(v) for k,v in result.items() if isinstance(v,list)},flush=True);return
  if mode=='place':
   idx=int(sys.argv[2]);selected=parts(s)[idx*10:(idx+1)*10]
+  if idx<0 or not selected:raise RuntimeError('Invalid placement batch')
   if idx in s.get('placedBatches',[]):raise RuntimeError('Already placed')
-  redraw('place',{'projectUuid':s['projectUuid'],'documentUuid':s['documentUuid'],'parts':selected},f'place-{idx:02}')
-  s.setdefault('placedBatches',[]).append(idx);save('state',s);return
+  batch('place',s,selected,count,idx);return
  if mode=='draw':
+  if set(s.get('placedBatches',[]))!=set(range(math.ceil(len(DATA['footprints'])/10))):raise RuntimeError('Finish placing components first')
   idx=int(sys.argv[2]);objects=board_objects();selected=objects[idx*75:(idx+1)*75]
-  if not selected:raise RuntimeError('No objects')
+  if idx<0 or not selected:raise RuntimeError('No objects')
   if idx in s.get('drawnBatches',[]):raise RuntimeError('Already drawn')
-  redraw('draw',{'projectUuid':s['projectUuid'],'documentUuid':s['documentUuid'],'objects':selected},f'draw-{idx:02}')
-  s.setdefault('drawnBatches',[]).append(idx);save('state',s);return
+  batch('draw',s,selected,count,idx);return
  if mode=='draw-plan':
   objects=board_objects();save('board-objects',objects);print('objects',len(objects),'batches',math.ceil(len(objects)/75));return
  raise RuntimeError(mode)
